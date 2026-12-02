@@ -52,6 +52,7 @@ middleware-pubsub/
 │   └── mensagem.go          # formato das mensagens trocadas (struct + tipos)
 ├── broker/
 │   ├── broker.go            # broker: tópicos, inscrições, publicação, encaminhamento entre brokers
+│   ├── pares.go             # o que cada broker sabe dos tópicos dos outros brokers
 │   └── cliente.go           # conexão de um cliente dentro do broker (fila de saída, ACKs pendentes)
 ├── cmd/
 │   └── broker/main.go       # executável do broker (flags de linha de comando)
@@ -109,6 +110,7 @@ flowchart LR
 - Os brokers formam uma **malha completa**: cada broker conhece os outros pela flag `-pares`.
 - Quando um broker recebe uma publicação de um cliente, ele entrega aos seus inscritos locais **e** encaminha a mensagem (`FWD`) para os outros brokers, que entregam aos inscritos deles. Assim, o publicador e o inscrito podem estar em brokers diferentes sem saber disso.
 - Um broker que recebe `FWD` só entrega localmente, nunca reencaminha, o que evita loops.
+- O `FWD` só vai para os brokers que **têm inscritos naquele tópico**. Cada broker sabe quais tópicos os outros têm (seção 3.5), então não gasta conexão com quem não vai entregar a mensagem para ninguém.
 
 ### 3.2 Fluxo de uma publicação (caminho feliz)
 
@@ -176,6 +178,39 @@ flowchart TB
 
 ---
 
+### 3.5 Encaminhamento só para brokers com inscritos
+
+Esta otimização foi sugerida pelo professor na discussão do documento de projeto. Na primeira versão, toda publicação gerava um `FWD` para **cada** outro broker, mesmo os que não tinham nenhum inscrito no tópico. Agora cada broker guarda, para cada par, a lista dos tópicos que têm inscritos lá (`interesses`), e em `publicar` pula os pares que não têm o tópico.
+
+Como cada broker fica sabendo dos tópicos dos outros:
+
+1. **Ao iniciar e a cada `-intervalo-sync` (padrão 5 s)**, o broker pergunta a cada par quais tópicos ele tem (mensagem `TOPICOS`) e substitui o que sabia sobre ele.
+2. **Quando um tópico é criado** num broker (primeira inscrição), ele manda `SYNC` para os pares, e cada par consulta de novo os tópicos de todos. O broker **só responde `OK` ao `SUB` depois disso**. Assim, quando o inscrito recebe o `OK`, os outros brokers já sabem que precisam encaminhar para ele.
+3. **Quando um tópico é removido** (último inscrito saiu ou caiu), o broker também manda `SYNC`, mas sem esperar.
+
+As regras que mantêm a confiabilidade:
+
+- **Na dúvida, encaminha.** Se um broker não conseguiu consultar um par (par fora do ar ou broker recém-iniciado), ele não sabe os tópicos dele e encaminha como antes.
+- **Informação velha só pode causar repasse a mais, nunca a menos.** Um par que perdeu inscritos e ainda aparece com o tópico recebe um `FWD` à toa e responde `SEM_INSCRITOS`. O caso contrário (par com inscrito novo que ainda não aparece) é evitado pelo item 2.
+- Essa informação não é persistida nem precisa ser recuperada: ela é refeita do zero a cada consulta.
+
+```mermaid
+sequenceDiagram
+    participant C as Coletor
+    participant B2 as Broker 2
+    participant B1 as Broker 1
+    participant B3 as Broker 3
+
+    C->>B2: SUB topico (primeira inscrição: tópico criado)
+    B2->>B1: SYNC
+    B1->>B2: TOPICOS?
+    B2-->>B1: OK [topico]
+    B1-->>B2: OK
+    B2->>B3: SYNC (em paralelo, mesmo fluxo)
+    B2-->>C: OK
+    Note over B1: agora B1 encaminha "topico" só para B2
+```
+
 ## 4. Protocolo
 
 Transporte: **TCP**. Formato: **JSON, uma mensagem por linha** (o `json.Encoder` do Go coloca `\n` no fim de cada objeto). Todas as mensagens usam a mesma struct, definida em [`protocolo/mensagem.go`](protocolo/mensagem.go):
@@ -198,6 +233,8 @@ type Mensagem struct {
 | `UNSUB` | cliente → broker | Remove a inscrição no `topico`. |
 | `ACK` | cliente → broker | Confirma que a mensagem `id` foi recebida e processada pela aplicação. |
 | `FWD` | broker → broker | Publicação encaminhada por outro broker. Só é entregue localmente. |
+| `TOPICOS` | broker → broker | Pergunta quais tópicos têm inscritos no broker. A resposta é `OK` com a lista no campo `topicos`. |
+| `SYNC` | broker → broker | Avisa que os tópicos do broker que enviou mudaram. Quem recebe consulta de novo os tópicos de todos os pares e responde `OK`. |
 | `MSG` | broker → cliente | Entrega de uma mensagem a um inscrito. |
 | `OK` | broker → cliente/broker | Sucesso. Em resposta a `PUB`/`FWD`, `entregues` diz para quantos inscritos foi entregue. |
 | `SEM_INSCRITOS` | broker → cliente/broker | A mensagem foi descartada porque o tópico não tem inscritos em nenhum broker. |
@@ -254,7 +291,7 @@ Decidimos que o ciclo de vida do tópico é **implícito**, ligado às inscriç�
 - **Remoção:** em `Broker.removerInscricao`, quando o último inscrito sai, o tópico é apagado do mapa (log `topico removido: ...`). Isso acontece tanto num `UNSUB` quanto quando a conexão do inscrito cai (`Broker.removerCliente`).
 - Publicar num tópico que não existe é o mesmo que publicar num tópico sem inscritos (R4).
 
-**Por que implícito e não com comandos `CRIAR`/`APAGAR`?** Com vários brokers, um tópico criado explicitamente teria que ser replicado em todos e sobreviver à queda de um broker. Do jeito implícito, cada broker só sabe dos tópicos dos seus próprios clientes, e quando um cliente troca de broker a biblioteca refaz as inscrições e o tópico é recriado sozinho. Não existe estado global para sincronizar. É o mesmo modelo do pub/sub do Redis e dos tópicos do MQTT.
+**Por que implícito e não com comandos `CRIAR`/`APAGAR`?** Com vários brokers, um tópico criado explicitamente teria que ser replicado em todos e sobreviver à queda de um broker. Do jeito implícito, cada broker só sabe dos tópicos dos seus próprios clientes, e quando um cliente troca de broker a biblioteca refaz as inscrições e o tópico é recriado sozinho. Não existe estado global para sincronizar: os brokers só consultam a lista de tópicos uns dos outros para decidir para onde encaminhar (seção 3.5), e essa lista é refeita do zero a cada consulta. É o mesmo modelo do pub/sub do Redis e dos tópicos do MQTT.
 
 ### R4 — Mensagem em tópico sem inscritos é descartada, com ciência do publicador
 
@@ -274,7 +311,7 @@ Em `Broker.publicar`:
 
 1. Pega uma cópia da lista de inscritos locais do tópico (`Broker.inscritos`).
 2. Para **cada inscrito**, em paralelo, chama `cliente.entregar`, que coloca uma `MSG` na fila de saída do inscrito e espera o `ACK` (com timeout `-timeout-entrega`).
-3. Para **cada broker par**, em paralelo, chama `Broker.encaminhar`, que abre uma conexão, envia `FWD` e espera a resposta com a quantidade de entregas daquele broker.
+3. Para **cada broker par que tem inscritos no tópico** (`Broker.parTemInscritos`, seção 3.5), em paralelo, chama `Broker.encaminhar`, que abre uma conexão, envia `FWD` e espera a resposta com a quantidade de entregas daquele broker.
 4. Espera todos terminarem (`sync.WaitGroup`).
 5. Responde `OK` com o total de `entregues`. Se algum inscrito não confirmou, responde `ERRO` e o publicador retransmite.
 
@@ -364,7 +401,8 @@ Essas duas restrições foram usadas para **simplificar**:
 | **Confirmação fim a fim** (OK só depois dos ACKs de todos os inscritos) em vez de ACK do broker + persistência | Confiabilidade sem disco e sem replicação entre brokers. Broker sem estado. | Latência maior por mensagem (espera a ida e volta até o inscrito). Um inscrito lento atrasa a confirmação dos publicadores daquele tópico. Aceitável pela latência relaxada. |
 | **Mensagem fica no publicador até ser entregue** | Queda do broker não perde nada. | O publicador precisa de memória para o buffer. Para sensores com poucas leituras por dia, isso é pequeno. |
 | **Entrega pelo menos uma vez + deduplicação por `id`** | Simples de implementar e de raciocinar. | Duplicatas podem trafegar na rede. A deduplicação tem janela de 10.000 ids por cliente. |
-| **Malha completa de brokers com encaminhamento (`FWD`)** | Qualquer cliente pode se conectar em qualquer broker. Não precisa de coordenação nem de eleição de líder. | Cada publicação gera N-1 encaminhamentos. Não escala para dezenas de brokers, mas para baixo volume e 3 brokers é suficiente. Configuração dos pares é estática. |
+| **Malha completa de brokers com encaminhamento (`FWD`)** | Qualquer cliente pode se conectar em qualquer broker. Não precisa de coordenação nem de eleição de líder. | No pior caso (inscritos em todos os brokers), cada publicação gera N-1 encaminhamentos. Configuração dos pares é estática. |
+| **Encaminhar só para brokers com inscritos no tópico** | Menos conexões e mensagens entre brokers. Uma publicação num tópico que só tem inscritos locais (ou nenhum) é respondida sem falar com os outros brokers. Um broker lento sem inscritos no tópico não atrasa mais essas publicações. | Os brokers passam a trocar a lista de tópicos (`TOPICOS`/`SYNC`), e a primeira inscrição num tópico fica um pouco mais lenta, porque espera os outros brokers saberem dela. É uma informação refeita a cada consulta, não um estado que precise ser recuperado. |
 | **Conexão nova por encaminhamento** | Código muito mais simples (sem multiplexação nem pool). | Custo de handshake TCP por mensagem. Irrelevante para baixo volume. |
 | **Ciclo de vida implícito dos tópicos** | Sem estado global de tópicos. Failover reconstrói tudo sozinho. | Não dá para "criar um tópico vazio" e ele existir sem inscritos. Como publicar num tópico sem inscritos já é descarte, isso não faz falta no cenário. |
 | **Inscrições não duráveis** | O broker não guarda mensagens para quem não está inscrito, cumprindo R4 e R5 literalmente. | Um inscrito que está fora do ar não recebe o que foi publicado nesse intervalo. Por isso a confiabilidade é garantida pelo publicador, que recebe `SEM_INSCRITOS` e tenta de novo depois. |
@@ -519,6 +557,7 @@ Flags do broker:
 | `-max-pendentes` | 50 | Publicações processadas ao mesmo tempo por conexão |
 | `-timeout-entrega` | 5s | Tempo máximo esperando o `ACK` de um inscrito |
 | `-timeout-par` | 8s | Tempo máximo esperando a resposta de outro broker |
+| `-intervalo-sync` | 5s | De quanto em quanto tempo o broker consulta os tópicos dos outros brokers (seção 3.5) |
 
 Para rodar só **um** broker, basta não passar `-pares`.
 

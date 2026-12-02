@@ -19,20 +19,26 @@ type Config struct {
 	MaxPendentes   int
 	TimeoutEntrega time.Duration
 	TimeoutPar     time.Duration
+	IntervaloSync  time.Duration
 }
 
 type Broker struct {
 	cfg     Config
 	mu      sync.Mutex
 	topicos map[string]map[*cliente]bool
+
+	muPares    sync.Mutex
+	muSync     sync.Mutex
+	interesses map[string]map[string]bool
 }
 
 var errParIndisponivel = errors.New("par indisponivel")
 
 func Novo(cfg Config) *Broker {
 	return &Broker{
-		cfg:     cfg,
-		topicos: make(map[string]map[*cliente]bool),
+		cfg:        cfg,
+		topicos:    make(map[string]map[*cliente]bool),
+		interesses: make(map[string]map[string]bool),
 	}
 }
 
@@ -42,6 +48,7 @@ func (b *Broker) Iniciar() error {
 		return err
 	}
 	log.Printf("broker escutando em %s (pares: %v)", b.cfg.Endereco, b.cfg.Pares)
+	go b.sincronizarPeriodicamente()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -75,56 +82,84 @@ func (b *Broker) atender(conn net.Conn) {
 				c.enviar(resp, b.cfg.TimeoutEntrega)
 			}(m)
 		case protocolo.Inscrever:
-			b.inscrever(c, m.Topico)
+			if b.inscrever(c, m.Topico) {
+				b.avisarPares()
+			}
 			c.enviar(protocolo.Mensagem{Tipo: protocolo.Ok, ID: m.ID, Topico: m.Topico}, b.cfg.TimeoutEntrega)
 		case protocolo.Desinscrever:
-			b.desinscrever(c, m.Topico)
+			if b.desinscrever(c, m.Topico) {
+				go b.avisarPares()
+			}
 			c.enviar(protocolo.Mensagem{Tipo: protocolo.Ok, ID: m.ID, Topico: m.Topico}, b.cfg.TimeoutEntrega)
 		case protocolo.Confirmacao:
 			c.confirmar(m.ID)
+		case protocolo.ListarTopicos:
+			c.enviar(protocolo.Mensagem{Tipo: protocolo.Ok, ID: m.ID, Topicos: b.listarTopicos()}, b.cfg.TimeoutEntrega)
+		case protocolo.Sincronizar:
+			b.atualizarInteresses()
+			c.enviar(protocolo.Mensagem{Tipo: protocolo.Ok, ID: m.ID}, b.cfg.TimeoutEntrega)
 		default:
 			c.enviar(protocolo.Mensagem{Tipo: protocolo.Erro, ID: m.ID, Erro: "tipo de mensagem desconhecido"}, b.cfg.TimeoutEntrega)
 		}
 	}
 }
 
-func (b *Broker) inscrever(c *cliente, topico string) {
+func (b *Broker) inscrever(c *cliente, topico string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	criado := false
 	if b.topicos[topico] == nil {
 		b.topicos[topico] = make(map[*cliente]bool)
 		log.Printf("topico criado: %s", topico)
+		criado = true
 	}
 	b.topicos[topico][c] = true
+	return criado
 }
 
-func (b *Broker) desinscrever(c *cliente, topico string) {
+func (b *Broker) desinscrever(c *cliente, topico string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.removerInscricao(c, topico)
+	return b.removerInscricao(c, topico)
 }
 
-func (b *Broker) removerInscricao(c *cliente, topico string) {
+func (b *Broker) removerInscricao(c *cliente, topico string) bool {
 	inscritos, ok := b.topicos[topico]
 	if !ok {
-		return
+		return false
 	}
 	delete(inscritos, c)
 	if len(inscritos) == 0 {
 		delete(b.topicos, topico)
 		log.Printf("topico removido: %s", topico)
+		return true
 	}
+	return false
 }
 
 func (b *Broker) removerCliente(c *cliente) {
 	c.fechar()
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	removeu := false
 	for topico, inscritos := range b.topicos {
-		if inscritos[c] {
-			b.removerInscricao(c, topico)
+		if inscritos[c] && b.removerInscricao(c, topico) {
+			removeu = true
 		}
 	}
+	b.mu.Unlock()
+	if removeu {
+		go b.avisarPares()
+	}
+}
+
+func (b *Broker) listarTopicos() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	lista := make([]string, 0, len(b.topicos))
+	for t := range b.topicos {
+		lista = append(lista, t)
+	}
+	return lista
 }
 
 func (b *Broker) inscritos(topico string) []*cliente {
@@ -160,6 +195,9 @@ func (b *Broker) publicar(m protocolo.Mensagem, encaminhar bool) protocolo.Mensa
 
 	if encaminhar {
 		for _, par := range b.cfg.Pares {
+			if !b.parTemInscritos(par, m.Topico) {
+				continue
+			}
 			wg.Add(1)
 			go func(par string) {
 				defer wg.Done()
